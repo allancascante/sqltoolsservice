@@ -264,7 +264,7 @@ jobs:
               $outcome = $unit.GetAttribute("outcome")
               $message = [string]$unit.SelectSingleNode("./*[local-name()='Output']/*[local-name()='ErrorInfo']/*[local-name()='Message']")?.InnerText
               $stack = [string]$unit.SelectSingleNode("./*[local-name()='Output']/*[local-name()='ErrorInfo']/*[local-name()='StackTrace']")?.InnerText
-              $assertionFailure = ($message + " " + $stack) -match 'NUnit\.Framework\.AssertionException|Xunit\.Sdk\.[A-Za-z]+Exception|AssertFailedException|Assertion failed|Expected .* but was'
+              $assertionFailure = ($message + " " + $stack) -match 'NUnit\.Framework\.AssertionException|Xunit\.Sdk\.[A-Za-z]+Exception|AssertFailedException|Assertion failed|Expected(?:\s*:)?\s+.*?\bbut was\b'
               $safeEvidence = ($message -replace '[\r\n\t]+', ' ' -replace '(?i)(password|pwd|token|access[_ -]?key)\s*[:=]\s*[^\s;,]+', '$1=[redacted]' -replace '@', '[at]' -replace '[<>]', '')
               $safeEvidence = $safeEvidence.Substring(0, [Math]::Min(600, $safeEvidence.Length)).Trim()
               $result.testOutcome = $outcome.ToLowerInvariant()
@@ -382,7 +382,7 @@ jobs:
             }
             for (const target of [issue_number, pull_number]) {
               const current = (await github.rest.issues.get({ owner, repo, issue_number: target })).data;
-              for (const label of allLabels) {
+              for (const label of allLabels.filter(name => name !== "repro:requested" && name !== "repro:fix-requested")) {
                 const keepOriginalRepro = phase === "fix" && ["repro:reproduced", "repro:not-reproduced", "repro:blocked"].includes(label);
                 if (label !== targetLabel && !keepOriginalRepro && current.labels.some(item => item.name === label)) await github.rest.issues.removeLabel({ owner, repo, issue_number: target, name: label });
               }
