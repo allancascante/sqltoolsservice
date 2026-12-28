@@ -1,0 +1,409 @@
+name: Validate SQL Tools Service reproduction
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Same-repository reproduction pull request
+        required: true
+        type: string
+      phase:
+        description: Run the original repro assertion or the same assertion after a fix
+        required: true
+        type: choice
+        options:
+          - repro
+          - fix
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sqltoolsservice-repro-validation-${{ inputs.pr_number }}-${{ inputs.phase }}
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: vars.REPRO_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.inspect.outputs.sha }}
+      issue: ${{ steps.inspect.outputs.issue }}
+      phase: ${{ steps.inspect.outputs.phase }}
+      verdict: ${{ steps.inspect.outputs.verdict }}
+      project: ${{ steps.inspect.outputs.project }}
+      test_name: ${{ steps.inspect.outputs.test_name }}
+      report_json: ${{ steps.inspect.outputs.report_json }}
+      repro_digest: ${{ steps.inspect.outputs.repro_digest }}
+      blocked_reason: ${{ steps.inspect.outputs.blocked_reason }}
+    steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Validate request and pin the current PR head
+        id: inspect
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          REPRO_MAINTAINERS: ${{ vars.REPRO_MAINTAINERS }}
+        with:
+          script: |
+            const { parseReproReport, parseFixReport, canValidateRepro, canValidateFix, explicitlyClosesIssue, isSecurityIssue, reportDigest } = await import(`file://${process.env.GITHUB_WORKSPACE}/scripts/bug-repro/policy.mjs`);
+            const { owner, repo } = context.repo;
+            const rawNumber = context.payload.inputs?.pr_number;
+            if (!/^\d+$/.test(rawNumber ?? "")) throw new Error("pr_number must contain only digits.");
+            const phase = context.payload.inputs.phase;
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: Number(rawNumber) })).data;
+            if (pr.state !== "open" || !pr.draft || pr.head.repo?.full_name !== `${owner}/${repo}` || pr.base.repo?.full_name !== `${owner}/${repo}`) {
+              throw new Error("Validation accepts only an open same-repository draft PR.");
+            }
+            const codeowners = (await github.rest.repos.getContent({ owner, repo, path: ".github/CODEOWNERS", ref: context.payload.repository.default_branch })).data;
+            const decoded = Buffer.from(codeowners.content, "base64").toString("utf8");
+            const listed = new Set((process.env.REPRO_MAINTAINERS ?? "").split(/[,\s]+/).filter(Boolean).map(value => value.replace(/^@/, "").toLowerCase()));
+            for (const line of decoded.split(/\r?\n/)) {
+              const tokens = line.trim().split(/\s+/);
+              if (tokens.length > 1 && !tokens[0].startsWith("#")) for (const token of tokens.slice(1)) if (token.startsWith("@")) listed.add(token.slice(1).toLowerCase());
+            }
+            if (!listed.has(context.actor.toLowerCase())) throw new Error("Only a configured maintainer or CODEOWNER may validate a PR.");
+            const issueNumberMatch = (pr.body ?? "").match(/^\s*Issue:\s*#(\d+)\s*$/im);
+            if (!issueNumberMatch) throw new Error("PR body must identify its linked issue with `Issue: #N`.");
+            const issueNumber = Number(issueNumberMatch[1]);
+            if (explicitlyClosesIssue(pr.body, owner, repo, issueNumber)) throw new Error("A reproduction/fix PR must not close the original issue automatically.");
+            const issue = (await github.rest.issues.get({ owner, repo, issue_number: issueNumber })).data;
+            if (issue.state !== "open" || isSecurityIssue(issue) || (issue.labels ?? []).some(label => label.name.toLowerCase() === "repro:skip" || label.name.toLowerCase() === "fixed" || (phase === "repro" && label.name === "repro:fixed"))) {
+              throw new Error("The linked issue is closed, security-related, opted out, or fixed.");
+            }
+            const prTimeline = await github.paginate(github.rest.issues.listEventsForTimeline, { owner, repo, issue_number: pr.number, per_page: 100 });
+            if (!prTimeline.some(event => event.event === "copilot_work_started")) throw new Error("The PR has no Copilot work-started provenance event.");
+            let report;
+            let reproDigest;
+            let verdict;
+            let project;
+            let testName;
+            if (phase === "repro") {
+              const parsed = parseReproReport(pr.body ?? "");
+              if (!parsed.valid) throw new Error(`Invalid repro report: ${parsed.error}.`);
+              report = parsed.report;
+              if (report.issueNumber !== issueNumber || report.testedSha !== pr.head.sha) throw new Error("Repro report must identify the linked issue and current PR head SHA.");
+              const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 });
+              if (!canValidateRepro(files.map(file => file.filename))) {
+                throw new Error("A reproduction PR may change tests and reproduction documentation only; product code must remain unchanged.");
+              }
+              reproDigest = reportDigest(report);
+              verdict = report.verdict;
+              project = report.project;
+              testName = report.testName;
+            } else if (phase === "fix") {
+              const parsed = parseFixReport(pr.body ?? "");
+              if (!parsed.valid) throw new Error(`Invalid fix report: ${parsed.error}.`);
+              report = parsed.report;
+              if (report.issueNumber !== issueNumber || report.passingSha !== pr.head.sha) throw new Error("Fix report must identify the linked issue and current PR head SHA.");
+              const original = parseReproReport(pr.body ?? "");
+              if (!original.valid || original.report.issueNumber !== issueNumber || report.preFixSha !== original.report.testedSha) throw new Error("The original reproduction report and red-tested SHA must remain intact.");
+              reproDigest = reportDigest(original.report);
+              const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: issueNumber, per_page: 100 });
+              const baseline = `<!-- sqltoolsservice-validation pr=${pr.number} sha=${report.preFixSha} phase=repro verdict=reproduced report=${reproDigest} -->`;
+              if (!comments.some(comment => (comment.body ?? "").includes(baseline))) throw new Error("The exact pre-fix SHA does not have a published reproduced validation.");
+              if (!(issue.labels ?? []).some(label => label.name === "repro:reproduced")) throw new Error("Only a published reproduced issue can be fixed.");
+              const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 });
+              const repro = parseReproReport(pr.body ?? "");
+              const changesSinceRed = await github.rest.repos.compareCommitsWithBasehead({
+                owner,
+                repo,
+                basehead: `${report.preFixSha}...${pr.head.sha}`,
+                per_page: 100,
+              });
+              if (!repro.valid || !canValidateFix({
+                changedFiles: files.map(file => file.filename),
+                changedSinceRed: (changesSinceRed.data.files ?? []).map(file => file.filename),
+              })) throw new Error("The same draft PR must contain the regression test and product fix, without changing the test or trusted automation after the red baseline.");
+              if (report.project !== repro.report.project || report.testName !== repro.report.testName) throw new Error("Fix report changed the original regression test.");
+              verdict = "fixed";
+              project = report.project;
+              testName = report.testName;
+            } else {
+              throw new Error("Unknown validation phase.");
+            }
+            core.setOutput("sha", pr.head.sha);
+            core.setOutput("issue", String(issueNumber));
+            core.setOutput("phase", phase);
+            core.setOutput("verdict", verdict);
+            core.setOutput("project", project);
+            core.setOutput("test_name", testName);
+            core.setOutput("report_json", JSON.stringify(report));
+            core.setOutput("repro_digest", reproDigest);
+            core.setOutput("blocked_reason", verdict === "blocked" ? report.blockReason : "");
+
+  test:
+    needs: inspect
+    if: needs.inspect.result == 'success' && needs.inspect.outputs.verdict != 'blocked'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      validation_json: ${{ steps.test.outputs.validation_json }}
+    steps:
+      - name: Checkout the exact PR test revision without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.inspect.outputs.sha }}
+          persist-credentials: false
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Restore tools and generate code
+        id: prepare
+        continue-on-error: true
+        run: |
+          set -e
+          dotnet tool restore
+          dotnet tool run dotnet-cake -- build.cake --target=CodeGen
+      - name: Start SQL Server fixture required by this integration-test project
+        id: sql
+        if: (contains(needs.inspect.outputs.project, 'IntegrationTests') || contains(needs.inspect.outputs.project, 'E2ETests')) && steps.prepare.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.ToCharArray()
+          $passwordBody = -join (1..24 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
+          $sqlPassword = "A1!b$passwordBody"
+          Write-Output "::add-mask::$sqlPassword"
+          Add-Content -Path $env:GITHUB_ENV -Value "SQL_PASSWORD=$sqlPassword"
+          Add-Content -Path $env:GITHUB_ENV -Value "sqlOnPrem_password=$sqlPassword"
+          Add-Content -Path $env:GITHUB_ENV -Value "sqlAzure_password=$sqlPassword"
+          docker pull mcr.microsoft.com/mssql/server:2025-latest
+          if ($LASTEXITCODE -ne 0) { throw "Could not pull the integration-test SQL Server fixture." }
+          docker run --detach --name sqltoolsservice-integration-tests --hostname sqltoolsservice-integration-tests --publish 1433:1433 --env ACCEPT_EULA=Y --env MSSQL_PID=Developer --env MSSQL_AGENT_ENABLED=true --env MSSQL_SA_PASSWORD="$sqlPassword" mcr.microsoft.com/mssql/server:2025-latest
+          if ($LASTEXITCODE -ne 0) { throw "Could not start the integration-test SQL Server fixture." }
+          $ready = $false
+          for ($attempt = 1; $attempt -le 30; $attempt++) {
+            docker exec sqltoolsservice-integration-tests /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P $sqlPassword -C -Q "SELECT 1" *> $null
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $ready) { throw "SQL Server fixture did not become ready." }
+          $sql = "IF NOT EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = 'testAccount') BEGIN CREATE LOGIN [testAccount] WITH PASSWORD = '$sqlPassword', CHECK_POLICY = OFF; END; ALTER SERVER ROLE [sysadmin] ADD MEMBER [testAccount];"
+          docker exec sqltoolsservice-integration-tests /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P $sqlPassword -C -Q $sql
+          if ($LASTEXITCODE -ne 0) { throw "Could not create the disposable integration-test login." }
+          @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <Instances>
+            <Instance VersionKey="sqlOnPrem"><DataSource>localhost</DataSource><UserId>testAccount</UserId><Password></Password></Instance>
+            <Instance VersionKey="sqlAzure"><DataSource>localhost</DataSource><UserId>testAccount</UserId><Password></Password></Instance>
+          </Instances>
+          '@ | Set-Content -Path test/Microsoft.SqlTools.ServiceLayer.TestEnvConfig/SQLConnectionInstances.CI.xml
+          dotnet run --project test/Microsoft.SqlTools.ServiceLayer.TestEnvConfig/Microsoft.SqlTools.ServiceLayer.TestEnvConfig.csproj -- test/Microsoft.SqlTools.ServiceLayer.TestEnvConfig/SQLConnectionInstances.CI.xml
+          if ($LASTEXITCODE -ne 0) { throw "Could not generate the local integration-test connection settings." }
+          $env:STS2_REQUIRE_SQLSERVER = "1"
+          $env:STS2_SQLSERVER_CONNSTRING = "Server=localhost,1433;User ID=testAccount;Password=$sqlPassword;Encrypt=False;TrustServerCertificate=True"
+          Add-Content -Path $env:GITHUB_ENV -Value "STS2_REQUIRE_SQLSERVER=1"
+          Add-Content -Path $env:GITHUB_ENV -Value "STS2_SQLSERVER_CONNSTRING=$env:STS2_SQLSERVER_CONNSTRING"
+      - name: Run exactly the reported NUnit test and verify its result
+        id: test
+        shell: pwsh
+        env:
+          TEST_PROJECT: ${{ needs.inspect.outputs.project }}
+          TEST_NAME: ${{ needs.inspect.outputs.test_name }}
+          REPORTED_VERDICT: ${{ needs.inspect.outputs.verdict }}
+          TESTED_SHA: ${{ needs.inspect.outputs.sha }}
+          PHASE: ${{ needs.inspect.outputs.phase }}
+          PREPARATION_RESULT: ${{ steps.prepare.outcome }}
+          SQL_FIXTURE_RESULT: ${{ steps.sql.outcome }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:TEST_PROJECT -notmatch '^test/[A-Za-z0-9._/-]+\.csproj$' -or $env:TEST_PROJECT -match '(^|/)\.\.(/|$)' -or $env:TEST_NAME -notmatch '^[A-Za-z_][A-Za-z0-9_.+`]*\.[A-Za-z_][A-Za-z0-9_.+`]*$') {
+            $preflightError = "The test selection failed the allowlist."
+          } else {
+            $preflightError = ""
+          }
+          $testCommand = "dotnet test $env:TEST_PROJECT --configuration Release --filter `"FullyQualifiedName=$env:TEST_NAME`" --logger `"trx;LogFileName=Repro.trx`" --results-directory TestResults"
+          $trxPath = Join-Path "$PWD/TestResults" "Repro.trx"
+          $testExit = -1
+          $result = @{
+            sha = $env:TESTED_SHA
+            phase = $env:PHASE
+            reportedVerdict = $env:REPORTED_VERDICT
+            project = $env:TEST_PROJECT
+            testName = $env:TEST_NAME
+            command = $testCommand
+            exitCode = $testExit
+            testsRun = 0
+            testOutcome = "not-run"
+            assertionFailure = $false
+            evidence = "No TRX test result was produced; validation is blocked."
+            verdict = "blocked"
+          }
+          $requiresSql = $env:TEST_PROJECT -match 'IntegrationTests|E2ETests'
+          if (-not $preflightError -and $env:PREPARATION_RESULT -ne "success") {
+            $preflightError = "Repository tool restore or CodeGen failed; validation is blocked."
+          }
+          if (-not $preflightError -and $requiresSql -and $env:SQL_FIXTURE_RESULT -ne "success") {
+            $preflightError = "The required local SQL Server test fixture did not start; validation is blocked."
+          }
+          if ($preflightError) {
+            $result.evidence = $preflightError
+          } else {
+            dotnet test $env:TEST_PROJECT --configuration Release --filter "FullyQualifiedName=$env:TEST_NAME" --logger "trx;LogFileName=Repro.trx" --results-directory "$PWD/TestResults"
+            $testExit = $LASTEXITCODE
+            $result.exitCode = $testExit
+          }
+          if (Test-Path $trxPath) {
+            [xml]$trx = Get-Content -Raw $trxPath
+            $results = @($trx.SelectNodes("//*[local-name()='UnitTestResult']"))
+            if ($results.Count -eq 1) {
+              $unit = $results[0]
+              $result.testsRun = $results.Count
+              $outcome = $unit.GetAttribute("outcome")
+              $message = [string]$unit.SelectSingleNode("./*[local-name()='Output']/*[local-name()='ErrorInfo']/*[local-name()='Message']")?.InnerText
+              $stack = [string]$unit.SelectSingleNode("./*[local-name()='Output']/*[local-name()='ErrorInfo']/*[local-name()='StackTrace']")?.InnerText
+              $assertionFailure = ($message + " " + $stack) -match 'NUnit\.Framework\.AssertionException|Xunit\.Sdk\.[A-Za-z]+Exception|AssertFailedException|Assertion failed|Expected .* but was'
+              $safeEvidence = ($message -replace '[\r\n\t]+', ' ' -replace '(?i)(password|pwd|token|access[_ -]?key)\s*[:=]\s*[^\s;,]+', '$1=[redacted]' -replace '@', '[at]' -replace '[<>]', '')
+              $safeEvidence = $safeEvidence.Substring(0, [Math]::Min(600, $safeEvidence.Length)).Trim()
+              $result.testOutcome = $outcome.ToLowerInvariant()
+              $result.assertionFailure = $assertionFailure
+              $result.evidence = if ($safeEvidence) { $safeEvidence } else { "The selected test produced $($outcome.ToLowerInvariant())." }
+              if ($env:REPORTED_VERDICT -eq "reproduced" -and $testExit -eq 1 -and $outcome -eq "Failed" -and $assertionFailure) {
+                $result.verdict = "reproduced"
+              } elseif (($env:REPORTED_VERDICT -eq "not-reproduced" -or $env:PHASE -eq "fix") -and $testExit -eq 0 -and $outcome -eq "Passed") {
+                $result.verdict = if ($env:PHASE -eq "fix") { "fixed" } else { "not-reproduced" }
+              } else {
+                $result.verdict = "blocked"
+                $result.evidence = "Observed exit $testExit and test outcome $($outcome.ToLowerInvariant()); the result did not meet the required assertion criteria. $safeEvidence"
+              }
+            } else {
+              $result.evidence = "Expected exactly one selected test result, found $($results.Count); validation is blocked."
+            }
+          }
+          $json = $result | ConvertTo-Json -Compress -Depth 5
+          "validation_json=$json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          @"
+          ## SQL Tools Service validation
+
+          - Tested SHA: `$($result.sha)`
+          - Test: `$($result.project)` :: `$($result.testName)`
+          - Command: `$testCommand`
+          - Exit status: `$testExit`
+          - Observed result: `$($result.verdict)` / `$($result.testOutcome)`
+          - Assertion: $($result.evidence)
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Stop disposable SQL Server fixture
+        if: always() && (contains(needs.inspect.outputs.project, 'IntegrationTests') || contains(needs.inspect.outputs.project, 'E2ETests'))
+        shell: pwsh
+        run: |
+          docker rm -f sqltoolsservice-integration-tests *> $null
+          exit 0
+
+  publish:
+    needs: [inspect, test]
+    if: always() && needs.inspect.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Publish the verified result
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          EXPECTED_SHA: ${{ needs.inspect.outputs.sha }}
+          ISSUE_NUMBER: ${{ needs.inspect.outputs.issue }}
+          PHASE: ${{ needs.inspect.outputs.phase }}
+          REPORT_VERDICT: ${{ needs.inspect.outputs.verdict }}
+          REPORT_JSON: ${{ needs.inspect.outputs.report_json }}
+          REPRO_DIGEST: ${{ needs.inspect.outputs.repro_digest }}
+          BLOCKED_REASON: ${{ needs.inspect.outputs.blocked_reason }}
+          VALIDATION_JSON: ${{ needs.test.outputs.validation_json }}
+          TEST_JOB_RESULT: ${{ needs.test.result }}
+        with:
+          script: |
+            const { cleanEvidence, verdictLabel, parseReproReport, parseFixReport, reportDigest } = await import(`file://${process.env.GITHUB_WORKSPACE}/scripts/bug-repro/policy.mjs`);
+            const { owner, repo } = context.repo;
+            const pull_number = Number(process.env.PR_NUMBER);
+            const issue_number = Number(process.env.ISSUE_NUMBER);
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number })).data;
+            if (pr.head.sha !== process.env.EXPECTED_SHA || pr.state !== "open" || !pr.draft) throw new Error("PR head changed; no verdict was published.");
+            const phase = process.env.PHASE;
+            const runUrl = `https://github.com/${owner}/${repo}/actions/runs/${context.runId}`;
+            let report;
+            try { report = JSON.parse(process.env.REPORT_JSON); } catch { throw new Error("The PR report could not be decoded."); }
+            let outcome;
+            let evidence;
+            if (process.env.REPORT_VERDICT === "blocked") {
+              outcome = "blocked";
+              evidence = cleanEvidence(process.env.BLOCKED_REASON);
+            } else if (process.env.TEST_JOB_RESULT !== "success" || !process.env.VALIDATION_JSON) {
+              outcome = "blocked";
+              evidence = "The isolated validation job did not complete; no test result is claimed.";
+            } else {
+              let result;
+              try { result = JSON.parse(process.env.VALIDATION_JSON); } catch { throw new Error("Validation result is missing or malformed."); }
+              if (result.sha !== pr.head.sha || result.phase !== phase) throw new Error("Validation output does not match the current PR SHA and phase.");
+              outcome = result.verdict;
+              evidence = cleanEvidence(result.evidence);
+              if (result.testsRun !== report.testsRun) {
+                outcome = "blocked";
+                evidence = "The PR report's test count does not match the independent TRX result.";
+              }
+              if (!["reproduced", "not-reproduced", "blocked", "fixed"].includes(outcome)) throw new Error("Validation produced an unsupported outcome.");
+              if (phase === "fix" && outcome !== "fixed") outcome = "blocked";
+            }
+            const currentRepro = parseReproReport(pr.body ?? "");
+            if (!currentRepro.valid || reportDigest(currentRepro.report) !== process.env.REPRO_DIGEST) throw new Error("The PR's original reproduction report changed during validation.");
+            let reportHash = reportDigest(report);
+            if (phase === "repro") {
+              if (reportHash !== process.env.REPRO_DIGEST || report.testedSha !== pr.head.sha) throw new Error("The repro report changed during validation.");
+            } else {
+              const currentFix = parseFixReport(pr.body ?? "");
+              if (!currentFix.valid || reportDigest(currentFix.report) !== reportHash || currentFix.report.passingSha !== pr.head.sha) throw new Error("The fix report changed during validation.");
+            }
+            const expected = cleanEvidence(report.expected, 400);
+            const actual = cleanEvidence(report.actual, 400);
+            const targetLabel = verdictLabel(outcome, phase);
+            const allLabels = ["repro:requested", "repro:fix-requested", "repro:reproduced", "repro:not-reproduced", "repro:blocked", "repro:fixed", "repro:fix-blocked"];
+            for (const name of allLabels) {
+              try { await github.rest.issues.getLabel({ owner, repo, name }); }
+              catch (error) {
+                if (error.status !== 404) throw error;
+                await github.rest.issues.createLabel({ owner, repo, name, color: name === "repro:requested" ? "1d76db" : "6f42c1" });
+              }
+            }
+            for (const target of [issue_number, pull_number]) {
+              const current = (await github.rest.issues.get({ owner, repo, issue_number: target })).data;
+              for (const label of allLabels) {
+                const keepOriginalRepro = phase === "fix" && ["repro:reproduced", "repro:not-reproduced", "repro:blocked"].includes(label);
+                if (label !== targetLabel && !keepOriginalRepro && current.labels.some(item => item.name === label)) await github.rest.issues.removeLabel({ owner, repo, issue_number: target, name: label });
+              }
+              await github.rest.issues.addLabels({ owner, repo, issue_number: target, labels: [targetLabel] });
+              if (current.labels.some(item => item.name === "repro:requested")) await github.rest.issues.removeLabel({ owner, repo, issue_number: target, name: "repro:requested" });
+              if (current.labels.some(item => item.name === "repro:fix-requested")) await github.rest.issues.removeLabel({ owner, repo, issue_number: target, name: "repro:fix-requested" });
+            }
+            const sha = process.env.EXPECTED_SHA;
+            const marker = `<!-- sqltoolsservice-validation pr=${pull_number} sha=${sha} phase=${phase} verdict=${outcome} report=${reportHash} -->`;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const issueBody = phase === "fix"
+              ? `**Fix validation: ${outcome}** on PR #${pull_number} at \`${sha}\`.\n\n${evidence}\n\n[Validation run](${runUrl})`
+              : `**Reproduction verdict: ${outcome}** on PR #${pull_number} at \`${sha}\`.\n\nExpected: ${expected}\n\nReported actual: ${actual}\n\nCI assertion: ${evidence}\n\n[Validation run](${runUrl})`;
+            if (!comments.some(comment => (comment.body ?? "").includes(marker))) {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body: `${issueBody}\n\n${marker}` });
+            }
+            if (phase === "repro") {
+              const prMarker = `<!-- sqltoolsservice-validation pr=${pull_number} sha=${sha} phase=repro verdict=${outcome} report=${reportHash} -->`;
+              const prComments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 });
+              if (!prComments.some(comment => (comment.body ?? "").includes(prMarker))) {
+                await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: `**Reproduction verdict: ${outcome}**\n\n${evidence}\n\n[Validation run](${runUrl})\n\n${prMarker}` });
+              }
+            }
+            core.info(`Published ${phase} validation for PR #${pull_number} at ${sha}: ${outcome}.`);

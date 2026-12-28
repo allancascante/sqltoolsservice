@@ -1,0 +1,213 @@
+name: SQL Tools Service owner review and reporter validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Fixed PR number (leave empty to sweep eligible PRs)
+        required: false
+        type: string
+  schedule:
+    - cron: "31 * * * *"
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: sqltoolsservice-repro-handoff-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  handoff:
+    if: vars.REPRO_ENABLED == 'true' && vars.REPRO_HANDOFF_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Gate owner approval and reporter validation
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          REPRO_REVIEWERS: ${{ vars.REPRO_REVIEWERS }}
+          REPRO_CONSUMER_GUIDE_URL: ${{ vars.REPRO_CONSUMER_GUIDE_URL }}
+        with:
+          script: |
+            const { parseReproReport, parseFixReport, hasCurrentOwnerApproval, artifactMatches, explicitlyClosesIssue, isSecurityIssue, reportDigest } = await import(`file://${process.env.GITHUB_WORKSPACE}/scripts/bug-repro/policy.mjs`);
+            const { owner, repo } = context.repo;
+            const defaultBranch = context.payload.repository.default_branch;
+            const requested = context.payload.inputs?.pr_number;
+            if (requested && !/^\d+$/.test(requested)) throw new Error("pr_number must contain only digits.");
+            let pulls;
+            if (requested) {
+              pulls = [Number(requested)];
+            } else {
+              pulls = (await github.paginate(github.rest.pulls.list, { owner, repo, state: "open", per_page: 100 }))
+                .filter(pr => (pr.labels ?? []).some(label => label.name === "repro:fixed"))
+                .map(pr => pr.number);
+            }
+            const getOwners = async () => {
+              const content = (await github.rest.repos.getContent({ owner, repo, path: ".github/CODEOWNERS", ref: defaultBranch })).data;
+              const text = Buffer.from(content.content, "base64").toString("utf8");
+              const configured = (process.env.REPRO_REVIEWERS ?? "").split(/[,\s]+/).filter(Boolean).map(value => value.replace(/^@/, "").toLowerCase());
+              if (configured.length) return [...new Set(configured)];
+              const owners = new Set();
+              for (const line of text.split(/\r?\n/)) {
+                const parts = line.trim().split(/\s+/);
+                if (parts.length > 1 && !parts[0].startsWith("#")) for (const part of parts.slice(1)) if (part.startsWith("@")) owners.add(part.slice(1).toLowerCase());
+              }
+              return [...owners];
+            };
+            const reviewers = await getOwners();
+            if (!reviewers.length) throw new Error("No CODEOWNERS or configured maintainers are available.");
+            const makeHandoffLabel = async () => {
+              try { await github.rest.issues.getLabel({ owner, repo, name: "repro:maintainer-handoff" }); }
+              catch (error) {
+                if (error.status !== 404) throw error;
+                await github.rest.issues.createLabel({ owner, repo, name: "repro:maintainer-handoff", color: "b60205" });
+              }
+            };
+            for (const pull_number of pulls) {
+              const pr = (await github.rest.pulls.get({ owner, repo, pull_number })).data;
+              if (pr.state !== "open" || pr.head.repo?.full_name !== `${owner}/${repo}` || pr.base.repo?.full_name !== `${owner}/${repo}`) continue;
+              const repro = parseReproReport(pr.body ?? "");
+              const fix = parseFixReport(pr.body ?? "");
+              if (!repro.valid || repro.report.verdict !== "reproduced" || !fix.valid
+                || fix.report.issueNumber !== repro.report.issueNumber
+                || fix.report.passingSha !== pr.head.sha
+                || fix.report.preFixSha !== repro.report.testedSha
+                || fix.report.project !== repro.report.project
+                || fix.report.testName !== repro.report.testName) {
+                core.info(`#${pull_number}: current repro/fix report is incomplete or does not match the PR head.`);
+                continue;
+              }
+              const issue_number = repro.report.issueNumber;
+              const reproDigest = reportDigest(repro.report);
+              const fixDigest = reportDigest(fix.report);
+              if (explicitlyClosesIssue(pr.body, owner, repo, issue_number)) {
+                core.info(`#${pull_number}: issue closing reference found; leaving the issue open for reporter validation.`);
+                continue;
+              }
+              const issue = (await github.rest.issues.get({ owner, repo, issue_number })).data;
+              if (issue.state !== "open" || isSecurityIssue(issue) || (issue.labels ?? []).some(label => ["repro:skip", "fixed"].includes(label.name.toLowerCase()))) continue;
+              const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+              const red = `<!-- sqltoolsservice-validation pr=${pull_number} sha=${fix.report.preFixSha} phase=repro verdict=reproduced report=${reproDigest} -->`;
+              const green = `<!-- sqltoolsservice-validation pr=${pull_number} sha=${pr.head.sha} phase=fix verdict=fixed report=${fixDigest} -->`;
+              if (!comments.some(comment => (comment.body ?? "").includes(red)) || !comments.some(comment => (comment.body ?? "").includes(green))) {
+                core.info(`#${pull_number}: exact red and green regression validations are not both published.`);
+                continue;
+              }
+              if (pr.draft) {
+                await github.graphql(
+                  `mutation($pullRequestId: ID!) {
+                    markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) {
+                      pullRequest { isDraft }
+                    }
+                  }`,
+                  { pullRequestId: pr.node_id },
+                );
+                core.info(`#${pull_number}: marked ready after the passing exact-head validation.`);
+              }
+              const requestedReviewers = (pr.requested_reviewers ?? []).map(user => user.login.toLowerCase());
+              const missingReviewers = reviewers
+                .filter(login => login !== pr.user.login.toLowerCase() && !login.endsWith("[bot]") && !requestedReviewers.includes(login))
+                .slice(0, 15);
+              if (missingReviewers.length) {
+                await github.rest.pulls.requestReviewers({ owner, repo, pull_number, reviewers: missingReviewers });
+                core.info(`#${pull_number}: requested eligible CODEOWNERS/configured maintainers.`);
+                continue;
+              }
+              const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 });
+              if (!hasCurrentOwnerApproval(reviews, { headSha: pr.head.sha, pullAuthor: pr.user.login, owners: reviewers })) {
+                core.info(`#${pull_number}: waiting for an owner approval of the current SHA and no outstanding changes request.`);
+                continue;
+              }
+              const guide = process.env.REPRO_CONSUMER_GUIDE_URL ?? "";
+              if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:blob|tree)\/[A-Za-z0-9._/-]+(?:#[A-Za-z0-9._-]+)?$/.test(guide)) {
+                await makeHandoffLabel();
+                const marker = `<!-- sqltoolsservice-consumer-guide-missing pr=${pull_number} sha=${pr.head.sha} -->`;
+                const prComments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 });
+                if (!prComments.some(comment => (comment.body ?? "").includes(marker))) {
+                  await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: `Owner approval is current, but reporter notification is held for a maintainer: set \`REPRO_CONSUMER_GUIDE_URL\` to supported instructions showing how this artifact exercises the original behavior.\n\n${marker}` });
+                }
+                core.warning(`#${pull_number}: no verified supported-consumer instructions are configured; reporter was not contacted.`);
+                continue;
+              }
+              const workflow = (await github.rest.actions.getWorkflow({ owner, repo, workflow_id: "repro-package.yml" })).data;
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, { owner, repo, workflow_id: workflow.id, event: "workflow_dispatch", per_page: 100 });
+              let selected;
+              let selectedArtifact;
+              for (const run of runs) {
+                if (run.head_branch !== defaultBranch || run.status !== "completed" || run.conclusion !== "success"
+                  || run.display_title !== `SQL Tools Service artifact for PR #${pull_number} at ${pr.head.sha}`) continue;
+                const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, { owner, repo, run_id: run.id, per_page: 100 });
+                const artifact = artifacts.find(item => item.name === `sqltoolsservice-${pr.head.sha}`);
+                if (artifactMatches({ sha: pr.head.sha, run, artifact, workflowId: workflow.id, defaultBranch })) {
+                  selected = run;
+                  selectedArtifact = artifact;
+                  break;
+                }
+              }
+              if (!selected) {
+                const artifactLabel = "repro:artifact-requested";
+                const current = (await github.rest.issues.get({ owner, repo, issue_number: pull_number })).data;
+                if (!current.labels.some(label => label.name === artifactLabel)) {
+                  try { await github.rest.issues.getLabel({ owner, repo, name: artifactLabel }); }
+                  catch (error) {
+                    if (error.status !== 404) throw error;
+                    await github.rest.issues.createLabel({ owner, repo, name: artifactLabel, color: "1d76db" });
+                  }
+                  await github.rest.issues.addLabels({ owner, repo, issue_number: pull_number, labels: [artifactLabel] });
+                  await github.rest.actions.createWorkflowDispatch({
+                    owner,
+                    repo,
+                    workflow_id: "repro-package.yml",
+                    ref: defaultBranch,
+                    inputs: {
+                      pr_number: String(pull_number),
+                      sha: pr.head.sha,
+                      project: fix.report.project,
+                      test_name: fix.report.testName,
+                    },
+                  });
+                  core.info(`#${pull_number}: dispatched least-privileged exact-SHA package validation.`);
+                } else {
+                  core.info(`#${pull_number}: waiting for the reserved package workflow or maintainer recovery.`);
+                }
+                continue;
+              }
+              const artifactUrl = `https://github.com/${owner}/${repo}/actions/runs/${selected.id}/artifacts/${selectedArtifact.id}`;
+              const runUrl = `https://github.com/${owner}/${repo}/actions/runs/${selected.id}`;
+              const guideUrl = guide;
+              const author = issue.user?.login;
+              if (!author || author.endsWith("[bot]") || !/^[A-Za-z0-9-]+$/.test(author)) {
+                await makeHandoffLabel();
+                core.warning(`#${pull_number}: issue author cannot be safely mentioned; reporter was not contacted.`);
+                continue;
+              }
+              const notified = `<!-- sqltoolsservice-reporter-validation sha=${pr.head.sha} -->`;
+              const priorNotification = comments.find(comment => (comment.body ?? "").includes(notified));
+              const body = [
+                priorNotification
+                  ? `Updated validation package for the already-approved SQL Tools Service fix at \`${pr.head.sha}\`.`
+                  : `@${author} an owner approved the SQL Tools Service fix at \`${pr.head.sha}\`.`,
+                "",
+                `Validation package: [download the Actions artifact](${artifactUrl}) and extract it to obtain the Service Layer portable ZIP. [Build and test run](${runUrl}). Sign in to GitHub if prompted; this artifact is from the public \`${owner}/${repo}\` repository and expires with the workflow retention period.`,
+                `Consumer instructions: ${guideUrl}`,
+                `Original report and fix: ${pr.html_url}`,
+                "",
+                "Please install this test build using the linked supported-consumer instructions, repeat the original steps from this issue, and report whether the behavior is fixed. This is a validation build, not a release.",
+                "",
+                notified,
+              ].join("\n");
+              if (priorNotification) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: priorNotification.id, body });
+                core.info(`#${pull_number}: refreshed the package link without mentioning the author again.`);
+              } else {
+                await github.rest.issues.createComment({ owner, repo, issue_number, body });
+                core.info(`#${pull_number}: notified the fork-local issue author for the currently approved SHA.`);
+              }
+            }
