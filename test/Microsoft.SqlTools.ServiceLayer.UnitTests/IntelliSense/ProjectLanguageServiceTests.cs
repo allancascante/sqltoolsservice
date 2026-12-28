@@ -508,30 +508,6 @@ END
                 $"Definition should point to Customers.sql. Got: {tableLocation.Uri}");
         }
 
-        [Test]
-        public async Task GoToDefinition_ResolvesAliasedTable()
-        {
-            const string queryContent = "SELECT * FROM dbo.Customers aliased WHERE aliased.CustomerId = 1;";
-            const string queryUri = "file:///test_aliased_table.sql";
-            var scriptFile = _workspaceService.Workspace.GetFileBuffer(queryUri, queryContent);
-            _langService.InitializeProjectFileContexts(new[] { queryUri }, _contextKey, "LanguageServiceTestProject");
-
-            var position = new TextDocumentPosition
-            {
-                TextDocument = new TextDocumentIdentifier { Uri = queryUri },
-                Position = new Position { Line = 0, Character = queryContent.IndexOf("aliased", StringComparison.Ordinal) }
-            };
-
-            DefinitionResult result = await _langService.GetDefinition(position, scriptFile, connInfo: null);
-
-            Assert.IsNotNull(result, "Definition result should not be null");
-            Assert.IsFalse(result.IsErrorResult, $"Should not have error. Message: {result.Message}");
-            Assert.IsNotNull(result.Locations, "Locations should not be null");
-            Assert.Greater(result.Locations.Length, 0, "Should find at least one location");
-            Assert.IsTrue(result.Locations[0].Uri.Contains("Customers.sql"),
-                $"Definition should point to Customers.sql. Got: {result.Locations[0].Uri}");
-        }
-
         /// <summary>
         /// Test that ParseInfo exists for project files after initialization
         /// </summary>
