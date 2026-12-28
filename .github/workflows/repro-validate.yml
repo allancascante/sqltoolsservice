@@ -217,7 +217,7 @@ jobs:
           PREPARATION_RESULT: ${{ steps.prepare.outcome }}
           SQL_FIXTURE_RESULT: ${{ steps.sql.outcome }}
         run: |
-          $ErrorActionPreference = "Continue"
+          $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $false
           if ($env:TEST_PROJECT -notmatch '^test/[A-Za-z0-9._/-]+\.csproj$' -or $env:TEST_PROJECT -match '(^|/)\.\.(/|$)' -or $env:TEST_NAME -notmatch '^[A-Za-z_][A-Za-z0-9_.+`]*\.[A-Za-z_][A-Za-z0-9_.+`]*$') {
             $preflightError = "The test selection failed the allowlist."
@@ -284,16 +284,18 @@ jobs:
           }
           $json = $result | ConvertTo-Json -Compress -Depth 5
           "validation_json=$json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          @"
+          @'
           ## SQL Tools Service validation
 
-          - Tested SHA: `$($result.sha)`
-          - Test: `$($result.project)` :: `$($result.testName)`
-          - Command: `$testCommand`
-          - Exit status: `$testExit`
-          - Observed result: `$($result.verdict)` / `$($result.testOutcome)`
-          - Assertion: $($result.evidence)
-          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          - Tested SHA: `{0}`
+          - Test: `{1}` :: `{2}`
+          - Command: `{3}`
+          - Exit status: `{4}`
+          - Observed result: `{5}` / `{6}`
+          - Assertion: {7}
+          '@ -f $result.sha, $result.project, $result.testName, $testCommand, $testExit, $result.verdict, $result.testOutcome, $result.evidence |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          exit 0
       - name: Stop disposable SQL Server fixture
         if: always() && (contains(needs.inspect.outputs.project, 'IntegrationTests') || contains(needs.inspect.outputs.project, 'E2ETests'))
         shell: pwsh
