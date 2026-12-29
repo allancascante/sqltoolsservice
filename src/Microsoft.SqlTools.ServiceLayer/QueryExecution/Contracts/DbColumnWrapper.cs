@@ -12,6 +12,7 @@ using System.Data.Common;
 using System.Data.SqlTypes;
 using System.Diagnostics;
 using Microsoft.SqlTools.Utility;
+using Newtonsoft.Json;
 
 namespace Microsoft.SqlTools.ServiceLayer.QueryExecution.Contracts
 {
@@ -145,6 +146,13 @@ namespace Microsoft.SqlTools.ServiceLayer.QueryExecution.Contracts
         }
 
         #region Properties
+
+        [JsonProperty]
+        public new string ColumnName
+        {
+            get => base.ColumnName;
+            set => base.ColumnName = value;
+        }
 
         /// <summary>
         /// Whether or not the column is bytes

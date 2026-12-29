@@ -12,7 +12,9 @@ using System.Threading.Tasks;
 using Microsoft.SqlTools.Hosting.Protocol;
 using Microsoft.SqlTools.Hosting.Protocol.Channel;
 using Microsoft.SqlTools.Hosting.Protocol.Contracts;
+using Microsoft.SqlTools.ServiceLayer.QueryExecution.Contracts.ExecuteRequests;
 using Moq;
+using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 
 namespace Microsoft.SqlTools.ServiceLayer.UnitTests.Messaging
@@ -46,6 +48,43 @@ namespace Microsoft.SqlTools.ServiceLayer.UnitTests.Messaging
                     return Task.FromResult(0);
                 });
             Assert.True(dispatcher.eventHandlers.Count > 0);            
+        }
+
+        [Test]
+        public async Task QueryCompleteEventPreservesColumnName()
+        {
+            var dispatcher = new TestMessageDispatcher(new Mock<ChannelBase>().Object);
+            QueryCompleteParams received = null;
+            dispatcher.SetEventHandler(QueryCompleteEvent.Type, (parameters, context) =>
+            {
+                received = parameters;
+                return Task.CompletedTask;
+            });
+
+            var contents = JObject.Parse(@"{
+                'ownerUri': 'file:///test.sql',
+                'batchSummaries': [{
+                    'resultSetSummaries': [{
+                        'columnInfo': [{ 'columnName': 'sample_id' }]
+                    }]
+                }]
+            }");
+            await dispatcher.Dispatch(Message.Event(QueryCompleteEvent.Type.MethodName, contents));
+
+            Assert.NotNull(received);
+            Assert.That(received.BatchSummaries, Has.Length.EqualTo(1));
+            Assert.That(received.BatchSummaries[0].ResultSetSummaries, Has.Length.EqualTo(1));
+            Assert.That(received.BatchSummaries[0].ResultSetSummaries[0].ColumnInfo, Has.Length.EqualTo(1));
+            Assert.That(received.BatchSummaries[0].ResultSetSummaries[0].ColumnInfo[0].ColumnName, Is.EqualTo("sample_id"));
+        }
+
+        private class TestMessageDispatcher : MessageDispatcher
+        {
+            public TestMessageDispatcher(ChannelBase channel) : base(channel)
+            {
+            }
+
+            public Task Dispatch(Message message) => DispatchMessage(message, MessageWriter);
         }
 
         [Test]
