@@ -720,6 +720,23 @@ GO";
         }
 
         [Test]
+        public async Task GetDefinitionFromAliasedTable()
+        {
+            const string queryString = "SELECT * FROM master.sys.objects aliased WHERE aliased.name = 'x'";
+            int aliasPosition = queryString.IndexOf("aliased", StringComparison.Ordinal);
+
+            DefinitionResult result = await PeekDefinitionAt(queryString, aliasPosition);
+
+            Assert.IsNotNull(result);
+            Assert.IsFalse(result.IsErrorResult, $"Should resolve the table alias. Message: {result.Message}");
+            Assert.IsNotNull(result.Locations);
+            Assert.IsNotEmpty(result.Locations);
+            Assert.That(GetObjectNameFromLocationUri(result.Locations[0].Uri), Is.EqualTo("master.sys.objects"));
+
+            Cleanup(result.Locations);
+        }
+
+        [Test]
         [Ignore("TODO: Fix after Linux integration test pipeline has been established")]
         public async Task GetDefinitionFromProcedures()
         {
